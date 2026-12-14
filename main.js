@@ -1,6 +1,7 @@
 // main.js
-const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, Notification } = require("electron");
+const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, Notification, shell } = require("electron");
 const path = require("path");
+const fs = require("fs");
 const Store = require("electron-store");
 const RiotClient = require("./riotClient");
 
@@ -11,13 +12,61 @@ let tray = null;
 let riotClient = null;
 let isQuitting = false;
 
+// Launched by the Windows login item with --hidden: stay in the tray instead of popping the window up.
+const startHidden = process.argv.includes("--hidden");
+
+// Only ever run one copy — two watchers would double-upload every match.
+const gotInstanceLock = app.requestSingleInstanceLock();
+if (!gotInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
+// ---------------- activity log file (so problems survive restarts) ----------------
+const LOG_MAX_BYTES = 1024 * 1024;
+function logFilePath() {
+  return path.join(app.getPath("userData"), "ra-tracker.log");
+}
+function writeLogFile(msg) {
+  try {
+    const file = logFilePath();
+    try {
+      if (fs.statSync(file).size > LOG_MAX_BYTES) fs.renameSync(file, file + ".old");
+    } catch {
+      /* file doesn't exist yet */
+    }
+    fs.appendFileSync(file, `${new Date().toISOString()} ${msg}\n`);
+  } catch {
+    /* logging must never crash the app */
+  }
+}
+
+// ---------------- remember which matches are already done ----------------
+const UPLOADED_KEEP = 300;
+function isUploaded(id) {
+  return (store.get("uploadedMatches", []) || []).includes(id);
+}
+function markUploaded(id) {
+  const list = store.get("uploadedMatches", []) || [];
+  if (list.includes(id)) return;
+  list.push(id);
+  store.set("uploadedMatches", list.slice(-UPLOADED_KEEP));
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 480,
     height: 680,
     minWidth: 420,
     minHeight: 560,
-    show: true, // always show on launch so the user sees the app before it ever minimizes
+    show: !startHidden, // show on a normal launch; stay in the tray when started at Windows login
     backgroundColor: "#080a10",
     icon: path.join(__dirname, "assets", "icon.png"),
     webPreferences: {
@@ -106,6 +155,7 @@ function updateTrayMenu(status) {
 }
 
 app.whenReady().then(() => {
+  if (!gotInstanceLock) return;
   createWindow();
   createTray();
 
@@ -114,8 +164,14 @@ app.whenReady().then(() => {
       apiUrl: store.get("apiUrl", "https://tracker2-ten.vercel.app"),
       trackerKey: store.get("trackerKey", ""),
       riotId: store.get("riotId", ""),
+      customOnly: store.get("customOnly", true),
     }),
-    onLog: (msg) => mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.send("log", msg),
+    isUploaded,
+    markUploaded,
+    onLog: (msg) => {
+      writeLogFile(msg);
+      mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.send("log", msg);
+    },
     onStatus: (status) => {
       updateTrayMenu(status);
       mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.send("status", status);
@@ -131,6 +187,16 @@ app.whenReady().then(() => {
     },
   });
 
+  // Keep the login item in sync (and launching hidden) for installed builds.
+  if (app.isPackaged) {
+    app.setLoginItemSettings({ openAtLogin: !!store.get("autostart", false), args: ["--hidden"] });
+  }
+
+  // Resume watching automatically. First run with no saved choice: follow the autostart setting.
+  const savedWatching = store.get("watching");
+  const shouldWatch =
+    savedWatching === undefined ? !!store.get("autostart", false) && !!store.get("trackerKey", "") : !!savedWatching;
+  if (shouldWatch) riotClient.start();
 });
 
 app.on("window-all-closed", (e) => {
@@ -149,6 +215,7 @@ ipcMain.handle("get-config", () => ({
   apiUrl: store.get("apiUrl", "https://tracker2-ten.vercel.app"),
   trackerKey: store.get("trackerKey", ""),
   riotId: store.get("riotId", ""),
+  customOnly: store.get("customOnly", true),
   autostart: store.get("autostart", false),
   watching: !!(riotClient && riotClient.running && !riotClient.paused),
   paused: !!(riotClient && riotClient.paused),
@@ -158,17 +225,20 @@ ipcMain.handle("save-config", (e, cfg) => {
   store.set("apiUrl", (cfg.apiUrl || "").trim());
   store.set("trackerKey", (cfg.trackerKey || "").trim());
   store.set("riotId", (cfg.riotId || "").trim());
+  store.set("customOnly", cfg.customOnly !== false);
   store.set("autostart", !!cfg.autostart);
-  app.setLoginItemSettings({ openAtLogin: !!cfg.autostart });
+  app.setLoginItemSettings({ openAtLogin: !!cfg.autostart, args: ["--hidden"] });
   return true;
 });
 
 ipcMain.handle("start-watching", () => {
+  store.set("watching", true);
   riotClient.start();
   return true;
 });
 
 ipcMain.handle("stop-watching", () => {
+  store.set("watching", false);
   riotClient.stop();
   return true;
 });
@@ -179,8 +249,18 @@ ipcMain.handle("pause-watching", () => {
 });
 
 ipcMain.handle("resume-watching", () => {
+  store.set("watching", true);
   riotClient.resume();
   return true;
+});
+
+ipcMain.handle("retry-last", () => riotClient.retryLast());
+
+ipcMain.handle("open-log-file", async () => {
+  const file = logFilePath();
+  if (!fs.existsSync(file)) fs.writeFileSync(file, "");
+  const err = await shell.openPath(file);
+  return !err;
 });
 
 ipcMain.handle("minimize-to-tray", () => {
