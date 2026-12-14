@@ -5,7 +5,10 @@ const els = {
   apiUrl: $("apiUrl"),
   trackerKey: $("trackerKey"),
   riotId: $("riotId"),
+  customOnly: $("customOnly"),
   autostart: $("autostart"),
+  retryBtn: $("retryBtn"),
+  logBtn: $("logBtn"),
   saveBtn: $("saveBtn"),
   testBtn: $("testBtn"),
   testResult: $("testResult"),
@@ -53,6 +56,7 @@ async function loadConfig() {
   els.apiUrl.value = cfg.apiUrl || "";
   els.trackerKey.value = cfg.trackerKey || "";
   els.riotId.value = cfg.riotId || "";
+  els.customOnly.checked = cfg.customOnly !== false;
   els.autostart.checked = !!cfg.autostart;
   setStatus(cfg.paused ? "paused" : cfg.watching ? "watching" : "idle");
 }
@@ -62,6 +66,7 @@ async function saveConfig() {
     apiUrl: els.apiUrl.value,
     trackerKey: els.trackerKey.value,
     riotId: els.riotId.value,
+    customOnly: els.customOnly.checked,
     autostart: els.autostart.checked,
   });
 }
@@ -99,12 +104,24 @@ els.testBtn.addEventListener("click", async () => {
   els.testResult.className = "test-result " + (result.ok ? "ok" : "fail");
 });
 
+els.retryBtn.addEventListener("click", async () => {
+  await window.api.retryLast();
+});
+
+els.logBtn.addEventListener("click", async () => {
+  await window.api.openLogFile();
+});
+
 els.minBtn.addEventListener("click", () => {
   window.api.minimizeToTray();
 });
 
 window.api.onLog((msg) => addLog(msg));
 window.api.onStatus((status) => setStatus(status));
-window.api.onUploadResult((result) => addLog(result.message, result.ok ? "upload-ok" : "upload-fail"));
+// The same message is already in the log (sent just before this), so just colour that line.
+window.api.onUploadResult((result) => {
+  const last = els.log.lastElementChild;
+  if (last && last.classList.contains("line")) last.classList.add(result.ok ? "upload-ok" : "upload-fail");
+});
 
 loadConfig();
