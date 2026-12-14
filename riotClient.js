@@ -1,6 +1,16 @@
 // riotClient.js
 // Node port of SCRIM_STATS_LAST2.bat — reads the local Riot lockfile, fetches
 // match details + player names, and pushes finished scrims to the tracker API.
+//
+// Changes in this version:
+//  - failed matches are retried with backoff instead of being abandoned
+//  - real HTTP status + Riot message shown in errors
+//  - request timeouts (a hung request can no longer freeze the watcher)
+//  - optional "custom games only" filter
+//  - already-uploaded matches are remembered across restarts
+//  - safer match-ID extraction + partial-line handling when tailing the log
+//  - client version / shard cached instead of re-reading the whole log each time
+//  - "retry last failed match" support
 
 const fs = require("fs");
 const path = require("path");
@@ -11,7 +21,10 @@ const CLIENT_PLATFORM_B64 =
   "ew0KCSJwbGF0Zm9ybVR5cGUiOiAiUEMiLA0KCSJwbGF0Zm9ybU9TIjogIldpbmRvd3MiLA0KCSJwbGF0Zm9ybU9TVmVyc2lvbiI6ICIxMC4wLjE5MDQyLjEuMjU2LjY0Yml0IiwNCgkicGxhdGZvcm1DaGlwc2V0IjogIlVua25vd24iDQp9";
 
 const FALLBACK_CLIENT_VERSION = "release-12.06-shipping-19-4440219";
-const MATCH_ID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const MATCH_ID_RE = new RegExp(UUID, "g");
+// Preferred: the match ID as it appears in a core-game URL. Falls back to any UUID on the line.
+const MATCH_URL_RE = new RegExp(`core-game/v1/matches/(${UUID})`, "g");
 
 // How long a match ID has to go "quiet" in the log (no new mentions) before
 // we treat the match as finished and try to fetch/upload it.
@@ -20,6 +33,12 @@ const QUIET_MS = 45_000;
 const POLL_MS = 5_000;
 // Matches older than this are dropped from memory so the map doesn't grow forever.
 const FORGET_MS = 6 * 60 * 60 * 1000; // 6 hours
+// Wait times between retries of a failed match (match-details is often not ready right away).
+const RETRY_DELAYS_MS = [20_000, 45_000, 90_000, 180_000, 300_000];
+// Never read more than this much new log in one go.
+const MAX_READ_BYTES = 64 * 1024 * 1024;
+// How long to trust the cached client version / shard.
+const META_TTL_MS = 10 * 60 * 1000;
 
 function getLockfilePath() {
   return path.join(process.env.LOCALAPPDATA || "", "Riot Games", "Riot Client", "Config", "lockfile");
@@ -28,7 +47,7 @@ function getLogPath() {
   return path.join(process.env.LOCALAPPDATA || "", "VALORANT", "Saved", "Logs", "ShooterGame.log");
 }
 
-function httpRequest(url, { method = "GET", headers = {}, body = null, insecure = false } = {}) {
+function httpRequest(url, { method = "GET", headers = {}, body = null, insecure = false, timeout = 15_000 } = {}) {
   return new Promise((resolve, reject) => {
     let u;
     try {
@@ -49,7 +68,9 @@ function httpRequest(url, { method = "GET", headers = {}, body = null, insecure 
       let data = "";
       res.on("data", (c) => (data += c));
       res.on("end", () => resolve({ statusCode: res.statusCode, body: data }));
+      res.on("error", reject);
     });
+    req.setTimeout(timeout, () => req.destroy(new Error(`Request timed out after ${Math.round(timeout / 1000)}s`)));
     req.on("error", reject);
     if (body) req.write(body);
     req.end();
@@ -59,24 +80,33 @@ function httpRequest(url, { method = "GET", headers = {}, body = null, insecure 
 class RiotClient {
   /**
    * @param {object} opts
-   * @param {() => {apiUrl:string, trackerKey:string, riotId:string}} opts.getConfig
+   * @param {() => {apiUrl:string, trackerKey:string, riotId:string, customOnly?:boolean}} opts.getConfig
    * @param {(msg:string)=>void} opts.onLog
    * @param {(status:'idle'|'watching'|'error')=>void} opts.onStatus
    * @param {(result:{ok:boolean,message:string})=>void} opts.onUpload
+   * @param {(matchId:string)=>boolean} [opts.isUploaded]   persisted "already done" check
+   * @param {(matchId:string)=>void} [opts.markUploaded]    persist a finished match ID
    */
-  constructor({ getConfig, onLog, onStatus, onUpload }) {
+  constructor({ getConfig, onLog, onStatus, onUpload, isUploaded, markUploaded }) {
     this.getConfig = getConfig;
     this.onLog = onLog || (() => {});
     this.onStatus = onStatus || (() => {});
     this.onUpload = onUpload || (() => {});
+    this.isUploaded = isUploaded || (() => false);
+    this.markUploaded = markUploaded || (() => {});
 
     this.running = false;
     this.paused = false;
     this.timer = null;
     this.logReadPos = 0;
-    this.seenMatches = new Map(); // matchId -> { lastSeen, uploaded }
+    this.partial = ""; // incomplete last line carried over to the next read
+    // matchId -> { lastSeen, uploaded, attempts, nextTryAt }
+    this.seenMatches = new Map();
     this.puuid = null;
+    this.lastFailedId = null;
     this._loggedWaiting = false;
+    this._meta = null; // { version, shard, at }
+    this._metaStale = false;
   }
 
   log(msg) {
@@ -114,9 +144,43 @@ class RiotClient {
     this.running = false;
     this.paused = false;
     this.seenMatches.clear();
+    this.partial = "";
     if (this.timer) clearTimeout(this.timer);
     this.onStatus("idle");
     this.log("Stopped watching.");
+  }
+
+  /** Re-queue the most recent match that failed, so it is retried straight away. */
+  retryLast() {
+    if (!this.running) {
+      this.log("Start watching first, then use Retry.");
+      return false;
+    }
+    let id = this.lastFailedId;
+    if (!id) {
+      // fall back to the most recently seen match that never finished
+      let newest = 0;
+      for (const [mid, e] of this.seenMatches) {
+        if (!e.uploaded && e.lastSeen >= newest) {
+          newest = e.lastSeen;
+          id = mid;
+        }
+      }
+    }
+    if (!id) {
+      this.log("Nothing to retry \u2014 no failed matches.");
+      return false;
+    }
+    const entry = this.seenMatches.get(id) || {};
+    entry.uploaded = false;
+    entry.attempts = 0;
+    entry.nextTryAt = 0;
+    entry.lastSeen = 0; // counts as "quiet" immediately
+    this.seenMatches.set(id, entry);
+    this._metaStale = true;
+    this.paused = false;
+    this.log(`Retrying match ${id.slice(0, 8)}\u2026`);
+    return true;
   }
 
   async _loop() {
@@ -128,6 +192,12 @@ class RiotClient {
     }
     if (!this.running) return;
     this.timer = setTimeout(() => this._loop(), POLL_MS);
+  }
+
+  _extractMatchIds(line) {
+    const specific = [...line.matchAll(MATCH_URL_RE)].map((m) => m[1]);
+    if (specific.length) return specific;
+    return line.match(MATCH_ID_RE) || [];
   }
 
   async _tick() {
@@ -145,24 +215,43 @@ class RiotClient {
     if (!fs.existsSync(logPath)) return;
 
     const stats = fs.statSync(logPath);
-    if (stats.size < this.logReadPos) this.logReadPos = 0; // log rotated
+    if (stats.size < this.logReadPos) {
+      // log rotated (new Valorant session)
+      this.logReadPos = 0;
+      this.partial = "";
+      this._meta = null;
+    }
 
     if (stats.size > this.logReadPos) {
-      const fd = fs.openSync(logPath, "r");
-      const length = stats.size - this.logReadPos;
+      let start = this.logReadPos;
+      if (stats.size - start > MAX_READ_BYTES) {
+        start = stats.size - MAX_READ_BYTES;
+        this.partial = "";
+      }
+      const length = stats.size - start;
       const buffer = Buffer.alloc(length);
-      fs.readSync(fd, buffer, 0, length, this.logReadPos);
-      fs.closeSync(fd);
-      this.logReadPos = stats.size;
+      let bytesRead = 0;
+      const fd = fs.openSync(logPath, "r");
+      try {
+        bytesRead = fs.readSync(fd, buffer, 0, length, start);
+      } finally {
+        fs.closeSync(fd);
+      }
+      this.logReadPos = start + bytesRead;
 
-      const chunk = buffer.toString("utf8");
-      for (const line of chunk.split(/\r?\n/)) {
+      // latin1 so a multi-byte character split across two reads can't corrupt anything;
+      // everything we look for (UUIDs, "ares-coregame") is plain ASCII.
+      const text = this.partial + buffer.toString("latin1", 0, bytesRead);
+      const lines = text.split(/\r?\n/);
+      this.partial = lines.pop() || "";
+      if (this.partial.length > 20_000) this.partial = "";
+
+      for (const line of lines) {
         if (!line.includes("ares-coregame")) continue;
-        const ids = line.match(MATCH_ID_RE);
-        if (!ids) continue;
-        for (const id of ids) {
+        for (const id of this._extractMatchIds(line)) {
           if (this.puuid && id === this.puuid) continue;
-          const entry = this.seenMatches.get(id) || { lastSeen: 0, uploaded: false };
+          if (this.isUploaded(id)) continue;
+          const entry = this.seenMatches.get(id) || { lastSeen: 0, uploaded: false, attempts: 0, nextTryAt: 0 };
           entry.lastSeen = Date.now();
           this.seenMatches.set(id, entry);
         }
@@ -176,10 +265,33 @@ class RiotClient {
   async _checkQuietMatches() {
     const now = Date.now();
     for (const [id, entry] of this.seenMatches) {
+      if (!this.running) return;
       if (entry.uploaded) continue;
-      if (now - entry.lastSeen >= QUIET_MS) {
-        entry.uploaded = true; // don't retry automatically even on failure — avoids spamming the API
-        await this._processMatch(id);
+      if (now - entry.lastSeen < QUIET_MS) continue;
+      if (entry.nextTryAt && Date.now() < entry.nextTryAt) continue;
+
+      const res = await this._processMatch(id);
+      entry.attempts = (entry.attempts || 0) + 1;
+
+      if (res.ok) {
+        entry.uploaded = true;
+        this.markUploaded(id);
+        if (this.lastFailedId === id) this.lastFailedId = null;
+      } else if (res.retryable && entry.attempts <= RETRY_DELAYS_MS.length) {
+        const delay = RETRY_DELAYS_MS[entry.attempts - 1];
+        entry.nextTryAt = Date.now() + delay;
+        this.lastFailedId = id;
+        this.log(
+          `Will retry match ${id.slice(0, 8)}\u2026 in ${Math.round(delay / 1000)}s ` +
+            `(attempt ${entry.attempts}/${RETRY_DELAYS_MS.length}).`
+        );
+      } else {
+        // permanent failure — stop trying automatically (the Retry button can still re-queue it)
+        entry.uploaded = true;
+        this.lastFailedId = id;
+        if (res.retryable) this.log(`Giving up on match ${id.slice(0, 8)}\u2026 after ${entry.attempts} tries. Use "Retry last failed match" to try again.`);
+        // only pop a notification once we've really given up, not on every retry
+        if (res.message) this.onUpload({ ok: false, message: res.message });
       }
     }
   }
@@ -187,24 +299,42 @@ class RiotClient {
   _forgetOldMatches() {
     const now = Date.now();
     for (const [id, entry] of this.seenMatches) {
-      if (now - entry.lastSeen > FORGET_MS) this.seenMatches.delete(id);
+      if (now - entry.lastSeen > FORGET_MS && now - (entry.nextTryAt || 0) > FORGET_MS) this.seenMatches.delete(id);
     }
   }
 
+  _isCustomGame(matchData) {
+    const info = matchData && matchData.matchInfo;
+    if (!info) return false; // malformed response: don't treat as custom
+    return info.provisioningFlowID === "CustomGame" || !info.queueID;
+  }
+
+  /** @returns {Promise<{ok:boolean, retryable?:boolean}>} */
   async _processMatch(matchId) {
     const cfg = this.getConfig();
+    const short = `${matchId.slice(0, 8)}\u2026`;
     if (!cfg.trackerKey || !cfg.apiUrl) {
-      this.log(`Match ${matchId.slice(0, 8)}\u2026 finished, but no tracker key is set yet.`);
-      return;
+      this.log(`Match ${short} finished, but no tracker key is set yet.`);
+      return { ok: false, retryable: false };
     }
 
-    this.log(`Match ${matchId.slice(0, 8)}\u2026 finished \u2014 fetching details\u2026`);
+    this.log(`Match ${short} finished \u2014 fetching details\u2026`);
     try {
       const auth = await this._getAuth();
-      const clientVersion = this._getClientVersion();
-      const shard = this._getShard();
+      const { version: clientVersion, shard } = this._getLogMeta(this._metaStale);
+      this._metaStale = false;
 
       const matchData = await this._fetchMatchDetails({ ...auth, clientVersion, shard, matchId });
+
+      if (cfg.customOnly !== false && !this._isCustomGame(matchData)) {
+        const info = matchData.matchInfo || {};
+        this.log(
+          `Match ${short} skipped \u2014 not a custom game ` +
+            `(${info.queueID || "no queue"} / ${info.provisioningFlowID || "no flow"}).`
+        );
+        return { ok: true };
+      }
+
       await this._resolveNames({ ...auth, clientVersion, shard, matchData });
 
       const result = await this._uploadToTracker({
@@ -214,12 +344,20 @@ class RiotClient {
         puuid: auth.puuid,
         matchData,
       });
-      this.onUpload(result);
-      this.log(result.message);
-    } catch (err) {
-      const msg = `Couldn't process match ${matchId.slice(0, 8)}\u2026: ${err.message}`;
+
+      if (result.ok) {
+        this.log(result.message);
+        if (!result.duplicate) this.onUpload(result); // no popup for silently-skipped duplicates
+        return { ok: true };
+      }
+      const msg = `Couldn't upload match ${short}: ${result.message}`;
       this.log(msg);
-      this.onUpload({ ok: false, message: msg });
+      return { ok: false, retryable: !!result.retryable, message: msg };
+    } catch (err) {
+      this._metaStale = true; // re-read client version / shard on the next attempt
+      const msg = `Couldn't process match ${short}: ${err.message}`;
+      this.log(msg);
+      return { ok: false, retryable: err.retryable !== false, message: msg };
     }
   }
 
@@ -246,27 +384,48 @@ class RiotClient {
     return { accessToken: json.accessToken, entitlementToken: json.token, puuid: json.subject, port, password };
   }
 
-  _getClientVersion() {
-    try {
-      const log = fs.readFileSync(getLogPath(), "utf8");
-      const m =
-        log.match(/(release-\d+\.\d+-shipping-\d+-\d+)/) || log.match(/(release-[\d.]+-shipping-\d+-\d+)/);
-      if (m) return m[1];
-    } catch {
-      /* fall through to default */
-    }
-    return FALLBACK_CLIENT_VERSION;
-  }
+  /** Client version + shard from the Valorant log, cached so we don't re-read a huge file for every match. */
+  _getLogMeta(force = false) {
+    if (!force && this._meta && Date.now() - this._meta.at < META_TTL_MS) return this._meta;
 
-  _getShard() {
+    const logPath = getLogPath();
+    const versionRe = /(release-\d+\.\d+-shipping-\d+-\d+)/;
+    const versionRe2 = /(release-[\d.]+-shipping-\d+-\d+)/;
+    const shardRe = /pd\.([a-z]+)\.a\.pvp\.net/;
+
+    const find = (text) => {
+      const v = text.match(versionRe) || text.match(versionRe2);
+      const s = text.match(shardRe);
+      return { version: v ? v[1] : null, shard: s ? s[1] : null };
+    };
+
+    let found = { version: null, shard: null };
     try {
-      const log = fs.readFileSync(getLogPath(), "utf8");
-      const m = log.match(/pd\.([a-z]+)\.a\.pvp\.net/);
-      if (m) return m[1];
+      // Both values show up early in the log, so look at the first few MB first.
+      const fd = fs.openSync(logPath, "r");
+      try {
+        const size = fs.fstatSync(fd).size;
+        const headLen = Math.min(size, 4 * 1024 * 1024);
+        const buf = Buffer.alloc(headLen);
+        const n = fs.readSync(fd, buf, 0, headLen, 0);
+        found = find(buf.toString("latin1", 0, n));
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (!found.version || !found.shard) {
+        const all = find(fs.readFileSync(logPath, "latin1"));
+        found = { version: found.version || all.version, shard: found.shard || all.shard };
+      }
     } catch {
-      /* fall through to default */
+      /* fall through to defaults */
     }
-    return "ap";
+
+    this._meta = {
+      version: found.version || FALLBACK_CLIENT_VERSION,
+      shard: found.shard || "ap",
+      at: Date.now(),
+    };
+    return this._meta;
   }
 
   async _fetchMatchDetails({ accessToken, entitlementToken, clientVersion, shard, matchId }) {
@@ -282,29 +441,42 @@ class RiotClient {
     try {
       json = JSON.parse(resp.body);
     } catch {
-      throw new Error("Match-details API returned an unexpected response.");
+      const err = new Error(`Match-details API returned an unexpected response (HTTP ${resp.statusCode}).`);
+      err.retryable = resp.statusCode === 429 || resp.statusCode >= 500 || resp.statusCode === 404;
+      throw err;
     }
-    if (json.errorCode) throw new Error(`Riot API error: ${json.errorCode}`);
+    if (json.errorCode || resp.statusCode >= 400) {
+      const bits = [`HTTP ${resp.statusCode}`];
+      if (json.errorCode) bits.push(json.errorCode);
+      if (json.message) bits.push(String(json.message).slice(0, 120));
+      const err = new Error(`Riot API error: ${bits.join(" \u2014 ")}`);
+      // Not-ready-yet (404), rate limit, server hiccups and expired-token style errors are worth retrying.
+      err.retryable =
+        resp.statusCode === 404 ||
+        resp.statusCode === 429 ||
+        resp.statusCode >= 500 ||
+        /BAD_CLAIMS|TOKEN|EXPIRED/i.test(String(json.errorCode || ""));
+      throw err;
+    }
     return json;
   }
 
   async _resolveNames({ accessToken, entitlementToken, clientVersion, shard, matchData, port, password }) {
     const puuids = (matchData.players || []).map((p) => p.subject);
 
-    const resp = await httpRequest(`https://pd.${shard}.a.pvp.net/name-service/v2/players`, {
-      method: "PUT",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "X-Riot-Entitlements-JWT": entitlementToken,
-        "X-Riot-ClientPlatform": CLIENT_PLATFORM_B64,
-        "X-Riot-ClientVersion": clientVersion,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(puuids),
-    });
-
     let nameList = [];
     try {
+      const resp = await httpRequest(`https://pd.${shard}.a.pvp.net/name-service/v2/players`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "X-Riot-Entitlements-JWT": entitlementToken,
+          "X-Riot-ClientPlatform": CLIENT_PLATFORM_B64,
+          "X-Riot-ClientVersion": clientVersion,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(puuids),
+      });
       nameList = JSON.parse(resp.body);
     } catch {
       /* best effort */
@@ -363,6 +535,7 @@ class RiotClient {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-tracker-key": trackerKey },
       body: JSON.stringify({ matchData, myRiotId: riotId, myPuuid: puuid }),
+      timeout: 30_000,
     });
     let json = {};
     try {
@@ -375,9 +548,13 @@ class RiotClient {
       return { ok: true, message: `Uploaded: ${s.map || "match"}${s.score ? ` (${s.score})` : ""}` };
     }
     if (resp.statusCode === 409) {
-      return { ok: true, message: "Already uploaded \u2014 skipped duplicate." };
+      return { ok: true, duplicate: true, message: "Already uploaded \u2014 skipped duplicate." };
     }
-    return { ok: false, message: json.error || `Upload failed (HTTP ${resp.statusCode}).` };
+    return {
+      ok: false,
+      retryable: resp.statusCode === 429 || resp.statusCode === 408 || resp.statusCode >= 500,
+      message: json.error || `Upload failed (HTTP ${resp.statusCode}).`,
+    };
   }
 
   /** Quick check used by the Setup screen's "Test connection" button. */
